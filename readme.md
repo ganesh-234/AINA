@@ -16,11 +16,11 @@ The project is designed around a practical question: *how can an AI application 
 
 | Area | What AINA provides |
 | --- | --- |
-| Evidence workflow | Upload documents, import public articles/PDFs, or paste notes; select sources; generate a structured report; review citations; export the result. |
+| Evidence workflow | Upload documents, import public articles/PDFs, paste notes, or paste a numbered bibliography with arXiv IDs, DOIs, or public links; select sources; generate a structured report; review citations; export the result. |
 | RAG | Adaptive full-document context for smaller source sets and semantic retrieval for larger corpora, with keyword fallback if embeddings are unavailable. |
-| Report quality | Medical, research, literature, executive, and general templates; evidence brief → draft → verification chain; inline `[Source N]` citations linked to stored evidence excerpts. |
+| Report quality | Medical, research, literature, executive, and general templates; evidence brief → draft → verification chain; inline `[Source N]` citations linked to stored evidence excerpts; report-level evaluation and claim grounding checks. |
 | Model resilience | Gemini-first routing for reports, Groq for fast chat, OpenRouter/Cerebras fallbacks, retries, live provider health, and streaming. |
-| Product polish | Authenticated per-user workspaces, report history, batch generation, Markdown/PDF/Word export, dark mode, and accessibility controls. |
+| Product polish | Authenticated per-user workspaces, report history, follow-up threads, batch generation, source analytics, Markdown/PDF/Word export, dark mode, and accessibility controls. |
 
 ## Screenshots
 
@@ -36,7 +36,7 @@ The project is designed around a practical question: *how can an AI application 
 
 ```text
 Source material
-  PDF · DOCX · TXT · image · pasted notes · public article/PDF URL
+  PDF · DOCX · TXT · image · pasted notes · public article/PDF URL · bibliography
        │
        ▼
 Extract + normalize + classify
@@ -64,6 +64,7 @@ Cited report
 ### Evidence-grounded reports
 
 - **Multi-format source library:** PDFs, DOCX files, plain text, images, pasted notes, and public article or PDF links.
+- **Bibliography import:** paste a numbered reference list and AINA resolves explicit arXiv IDs, DOIs, and public URLs into independent evidence sources. It reports inaccessible or ambiguous entries instead of treating them as evidence.
 - **Robust document extraction:** `pdf-parse` and Mammoth handle digital files; optional Gemini vision extraction supports scanned documents and cleaner table reconstruction.
 - **Document intelligence:** sources are classified and stored with structured sections, metadata, evidence candidates, chunk/page provenance, and optional embeddings.
 - **Adaptive RAG:** AINA sends all source material when it fits the context budget; otherwise it retrieves semantically relevant chunks using cosine similarity. Keyword retrieval is a reliable fallback.
@@ -74,7 +75,8 @@ Cited report
   - Research paper analysis — methods, results, discussion, limitations, and implications.
   - Literature synthesis, executive brief, and general research report.
 - **Quality chain:** an optional analyze → draft → verify workflow first extracts a fact-focused evidence brief, then drafts the report, then runs a best-effort grounding pass to remove or soften unsupported statements.
-- **Delivery tools:** live streaming, per-source batch generation, saved report history, duplicate/rename/delete actions, and PDF, DOCX, HTML, or Markdown export.
+- **Delivery tools:** live streaming, per-source batch generation, saved report history, duplicate/rename/delete actions, report follow-up threads, and PDF, DOCX, HTML, or Markdown export.
+- **Analysis and evaluation:** library/report keyword and document statistics, AI-extracted findings and limitations, report comparison/synthesis, pipeline benchmarks, template-schema checks, citation metrics, and claim-level grounding checks.
 
 ### Multi-provider AI runtime
 
@@ -85,6 +87,7 @@ AINA uses a configurable OpenAI-compatible provider abstraction instead of bindi
 - **OpenRouter** and **Cerebras** can be configured as fallbacks.
 - The router records latency and failure statistics, retries temporary `429`/`503` responses, chooses providers by workload, and fails over before returning a local fallback.
 - The Report Studio includes a live health panel so users can see configured providers, models, availability, and response latency.
+- Provider failures and recoveries are recorded locally for a human-reviewed improvement cycle; AINA never changes or deploys its own code automatically.
 
 All model names and provider keys are environment-configurable. The checked-in example contains placeholders only.
 
@@ -113,13 +116,14 @@ All model names and provider keys are environment-configurable. The checked-in e
                                 │ HTTPS / REST + JWT
 ┌───────────────────────────────▼─────────────────────────────────┐
 │ Express 5 API                                                     │
-│ Auth · Chat · Source library · RAG · Reports · Exports           │
+│ Auth · Chat · Source library · RAG · Reports · Exports · Quality │
 ├───────────────┬───────────────────────────────┬─────────────────┤
 │ MongoDB       │ Document pipeline             │ Model router    │
 │ users         │ parse → classify → chunk      │ Gemini          │
 │ conversations │ embed → retrieve → cite       │ Groq            │
-│ sources       │                               │ OpenRouter      │
+│ sources       │ evaluate → ground → benchmark │ OpenRouter      │
 │ reports       │                               │ Cerebras        │
+│ report threads│                               │                 │
 └───────────────┴───────────────────────────────┴─────────────────┘
 ```
 
@@ -225,7 +229,7 @@ GitHub Actions runs the backend tests and frontend production build on pushes to
 AINA/
 ├── backend/
 │   ├── controllers/       # auth, chat, and Report Studio workflows
-│   ├── models/            # User, Conversation, Source, Report
+│   ├── models/            # User, Conversation, Source, Report, ReportThread
 │   ├── routes/            # authenticated API endpoints
 │   ├── services/          # LLM routing, RAG, extraction, exports, templates
 │   └── tests/             # document intelligence and unit checks
@@ -238,18 +242,21 @@ AINA/
 └── docker-compose.yml
 ```
 
+## Human-reviewed improvement loop
+
+AINA records provider failures, recoveries, and server errors locally so recurring problems can be reviewed with evidence. The app can generate a grouped issue digest from those local logs. A human can then use the digest to open a focused pull request, review it, and decide whether to merge it. The workflow is deliberately **not** self-modifying or self-deploying. See [`self-improve/README.md`](self-improve/README.md) for the process.
+
 ## Engineering decisions
 
 - **Grounding before generation:** source selection and a fact-first evidence brief reduce the chance that report content drifts away from the supplied material.
 - **Graceful degradation:** failed embedding calls fall back to keyword retrieval; failed secondary prompt-chain steps preserve the best valid draft; model calls fail over across configured providers.
 - **Honest medical positioning:** the UI and prompts frame reports as evidence summaries, not diagnoses or treatment plans.
 - **Secure-by-default ingestion:** fetching arbitrary URLs and buffering arbitrary uploads are common application risks, so the project explicitly limits both.
-- **Testable services:** deterministic document intelligence is kept separate from model calls, enabling local tests without an AI key.
+- **Testable services:** deterministic document intelligence and evaluation metrics are kept separate from model calls, enabling local tests without an AI key.
 
 ## Future improvements
 
-- Citation-level source highlighting in the report reader
-- Evaluation dataset for grounding, citation accuracy, and report-quality regression tests
+- Curated evaluation dataset for grounding, citation accuracy, and report-quality regression tests
 - Optional re-ranking and hybrid retrieval tuning
 - Background jobs/queues for very large batch workloads
 - Deployment configuration for managed MongoDB and production secret storage
