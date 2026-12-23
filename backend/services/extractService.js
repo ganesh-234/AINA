@@ -24,7 +24,14 @@ const MAX_URL_REDIRECTS = 4;
 /* ---------------- AI (Gemini vision) document extraction ---------------- */
 // Uses Gemini's multimodal API to OCR scanned pages AND reconstruct tables as
 // clean Markdown — far better than plain-text PDF parsing for complex documents.
-const geminiVisionModel = () => process.env.GEMINI_EXTRACT_MODEL?.trim() || process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash";
+// Vision/extraction models, tried in order (comma-separated), so extraction
+// falls back from the primary model to a lighter one when quota is exhausted.
+const geminiVisionModels = () => {
+  const raw = process.env.GEMINI_EXTRACT_MODEL || process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+  const list = String(raw).split(",").map((m) => m.trim()).filter(Boolean);
+  return list.length ? list : ["gemini-3.5-flash-lite"];
+};
+const geminiVisionModel = () => geminiVisionModels()[0];
 function geminiVisionAvailable() {
   return Boolean(process.env.GEMINI_API_KEY?.trim()) && (process.env.AI_EXTRACTION || "on") !== "off";
 }
@@ -50,7 +57,7 @@ const EXTRACT_PROMPTS = {
 
 async function geminiExtractDocument(buffer, mimeType, kind = "full") {
   const key = process.env.GEMINI_API_KEY.trim();
-  const model = geminiVisionModel();
+  const models = geminiVisionModels();
   const body = {
     contents: [
       {
@@ -62,24 +69,44 @@ async function geminiExtractDocument(buffer, mimeType, kind = "full") {
     ],
     generationConfig: { maxOutputTokens: 8192, temperature: 0 },
   };
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 120000);
-  let r;
-  try {
-    r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-      method: "POST",
-      signal: controller.signal,
-      headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-  } finally {
-    clearTimeout(timeout);
+  const FALLBACK = new Set([429, 503, 404, 400]);
+  let lastErr;
+  for (let mi = 0; mi < models.length; mi++) {
+    const model = models[mi];
+    const hasNext = mi < models.length - 1;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 120000);
+    let r;
+    try {
+      r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        signal: controller.signal,
+        headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    } catch (e) {
+      lastErr = e;
+      if (hasNext) { console.warn(`[extract] ${model} failed (${e.message}); trying next model`); clearTimeout(timeout); continue; }
+      clearTimeout(timeout);
+      throw e;
+    } finally {
+      clearTimeout(timeout);
+    }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      lastErr = new Error(j.error?.message || "Gemini extraction HTTP " + r.status);
+      if (hasNext && FALLBACK.has(r.status)) { console.warn(`[extract] ${model} HTTP ${r.status}; falling back to ${models[mi + 1]}`); continue; }
+      throw lastErr;
+    }
+    const text = (j.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("").trim();
+    if (!text) {
+      lastErr = new Error("Gemini returned no extractable text.");
+      if (hasNext) continue;
+      throw lastErr;
+    }
+    return text;
   }
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error?.message || "Gemini extraction HTTP " + r.status);
-  const text = (j.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("").trim();
-  if (!text) throw new Error("Gemini returned no extractable text.");
-  return text;
+  throw lastErr || new Error("Gemini extraction failed.");
 }
 
 // Chained AI enrichment: for a text-rich document whose plain-text layer we

@@ -8,6 +8,8 @@ dotenv.config({ path: loadedEnvPath });
 
 console.log("[llmService] loading env from", loadedEnvPath);
 
+const issueLog = require("./issueLogService");
+
 /* ================================================================== */
 /* Provider registry with enhanced metadata                            */
 /* ================================================================== */
@@ -81,6 +83,31 @@ const PROVIDERS = {
 /* ================================================================== */
 const providerStats = {};
 
+/* ================================================================== */
+/* Self-healing: circuit breakers + incident log                       */
+/* ================================================================== */
+// After this many consecutive failures a provider's circuit "opens" and the
+// pool skips it for a cooldown, then lets a single trial through ("half-open").
+const CIRCUIT_THRESHOLD = parseInt(process.env.LLM_CIRCUIT_THRESHOLD || "3", 10);
+const CIRCUIT_COOLDOWN_MS = parseInt(process.env.LLM_CIRCUIT_COOLDOWN_MS || "60000", 10);
+const circuitOpenUntil = {}; // key -> timestamp the circuit reopens (stays skippable until then)
+
+function circuitState(key) {
+  const until = circuitOpenUntil[key] || 0;
+  if (!until) return "closed";
+  if (Date.now() < until) return "open";
+  return "half-open"; // cooldown elapsed; allow one trial before fully closing
+}
+
+const INCIDENT_MAX = parseInt(process.env.LLM_INCIDENT_MAX || "60", 10);
+const incidents = []; // ring buffer of recent provider failures/recoveries
+function recordIncident(kind, key, message) {
+  incidents.unshift({ at: Date.now(), kind, provider: key, message: String(message || "").slice(0, 200) });
+  if (incidents.length > INCIDENT_MAX) incidents.length = INCIDENT_MAX;
+  // Mirror to the durable issue log for the human-in-the-loop improvement cycle.
+  try { issueLog.logIssue({ kind, source: "llm:" + key, message }); } catch { /* best effort */ }
+}
+
 function initProviderStats(key) {
   if (!providerStats[key]) {
     providerStats[key] = {
@@ -105,14 +132,20 @@ function recordSuccess(key, latencyMs) {
   stats.lastSuccess = Date.now();
   stats.consecutiveFailures = 0;
   stats.successRate = stats.successCount / (stats.successCount + stats.failureCount);
+  if (circuitOpenUntil[key]) { recordIncident("recovered", key, "provider recovered"); circuitOpenUntil[key] = 0; }
 }
 
-function recordFailure(key) {
+function recordFailure(key, message) {
   const stats = initProviderStats(key);
   stats.failureCount++;
   stats.lastFailure = Date.now();
   stats.consecutiveFailures++;
   stats.successRate = stats.successCount / (stats.successCount + stats.failureCount);
+  recordIncident("failure", key, message);
+  if (stats.consecutiveFailures >= CIRCUIT_THRESHOLD && circuitState(key) !== "open") {
+    circuitOpenUntil[key] = Date.now() + CIRCUIT_COOLDOWN_MS;
+    recordIncident("circuit-open", key, `opened after ${stats.consecutiveFailures} consecutive failures`);
+  }
 }
 
 function getProviderHealth(key) {
@@ -211,8 +244,12 @@ function selectOptimalProvider(taskType, options = {}) {
  * Build an ordered failover chain starting with optimal provider
  */
 function buildFailoverChain(taskType, options = {}) {
-  const available = availableProviders();
-  if (available.length === 0) return [];
+  const all = availableProviders();
+  if (all.length === 0) return [];
+  // Self-healing: drop providers whose circuit is open, but never give up
+  // entirely; if every provider is open, fall back to the full list.
+  const healthy = all.filter((k) => circuitState(k) !== "open");
+  const available = healthy.length ? healthy : all;
   if (available.length === 1) return available;
 
   // A caller can choose a provider for a workload (for example Gemini for a
@@ -259,9 +296,27 @@ function availableProviders() {
 }
 
 function providerModel(key) {
-  const p = PROVIDERS[key];
-  return process.env[p.modelEnv]?.trim() || p.defaultModel;
+  // The first configured model (used for status display and as the primary).
+  return providerModels(key)[0];
 }
+
+// A provider may be configured with a comma-separated list of models, tried in
+// order within the provider before failover moves to the next provider. This
+// lets e.g. Gemini use "gemini-3.5-flash,gemini-3.5-flash-lite": the primary
+// model first, then the lighter model when the primary's free quota is spent.
+function providerModels(key) {
+  const p = PROVIDERS[key];
+  const list = String(process.env[p.modelEnv] || "")
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+  return list.length ? list : [p.defaultModel];
+}
+
+// HTTP statuses where it is worth trying the NEXT model in the same provider
+// (quota exhausted, model overloaded, or a model name unavailable) rather than
+// giving up on the provider.
+const MODEL_FALLBACK_STATUS = new Set([429, 503, 404, 400]);
 
 /* ================================================================== */
 /* Prompt assembly (unchanged)                                         */
@@ -313,10 +368,10 @@ function buildMessages(historyMessages, userMessage, options = {}) {
 /* ================================================================== */
 const MAX_RETRIES = parseInt(process.env.LLM_RETRIES || "2", 10);
 
-function requestBody(key, messages, options, stream) {
+function requestBody(key, model, messages, options, stream) {
   const p = PROVIDERS[key];
   const body = {
-    model: providerModel(key),
+    model,
     messages,
     temperature: options.temperature ?? parseFloat(process.env.LLM_TEMPERATURE || "0.7"),
     top_p: options.topP ?? parseFloat(process.env.LLM_TOP_P || "0.95"),
@@ -353,33 +408,44 @@ async function callProvider(key, messages, options = {}) {
   const apiKey = providerKey(key);
   if (!apiKey) throw new Error(`Missing ${p.keyEnv}`);
 
-  const startTime = Date.now();
-
-  try {
-    const response = await fetchWithRetry(
-      p.url,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-        body: JSON.stringify(requestBody(key, messages, options, false)),
-      },
-      options.timeoutMs
-    );
-
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const msg = result.error?.message || result.error || result.message || `${p.label} HTTP ${response.status}`;
-      throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+  // Try each configured model in order (e.g. gemini-3.5-flash then -flash-lite).
+  // On ANY failure, immediately fall to the next model. No locking, no state.
+  const models = providerModels(key);
+  let lastErr;
+  for (let mi = 0; mi < models.length; mi++) {
+    const model = models[mi];
+    const hasNext = mi < models.length - 1;
+    const startTime = Date.now();
+    try {
+      const response = await fetchWithRetry(
+        p.url,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+          body: JSON.stringify(requestBody(key, model, messages, options, false)),
+        },
+        options.timeoutMs
+      );
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const msg = result.error?.message || result.error || result.message || `${p.label} HTTP ${response.status}`;
+        const err = new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+        err.status = response.status;
+        if (hasNext) { console.warn(`[llmService] ${key}/${model} HTTP ${response.status}; falling back to ${models[mi + 1]}`); lastErr = err; continue; }
+        throw err;
+      }
+      recordSuccess(key, Date.now() - startTime);
+      if (mi > 0) console.log(`[llmService] ${key} used fallback model ${model}`);
+      return cleanModelResponse(result.choices?.[0]?.message?.content);
+    } catch (error) {
+      lastErr = error;
+      if (hasNext) { console.warn(`[llmService] ${key}/${model} failed (${error.message}); falling back to ${models[mi + 1]}`); continue; }
+      recordFailure(key, error.message);
+      throw error;
     }
-
-    const latency = Date.now() - startTime;
-    recordSuccess(key, latency);
-
-    return cleanModelResponse(result.choices?.[0]?.message?.content);
-  } catch (error) {
-    recordFailure(key);
-    throw error;
   }
+  recordFailure(key, lastErr && lastErr.message);
+  throw lastErr || new Error(`${p.label} failed`);
 }
 
 async function callProviderStream(key, messages, options = {}, onToken) {
@@ -387,65 +453,69 @@ async function callProviderStream(key, messages, options = {}, onToken) {
   const apiKey = providerKey(key);
   if (!apiKey) throw new Error(`Missing ${p.keyEnv}`);
 
-  const startTime = Date.now();
+  const models = providerModels(key);
+  let lastErr;
+  for (let mi = 0; mi < models.length; mi++) {
+    const model = models[mi];
+    const hasNext = mi < models.length - 1;
+    const startTime = Date.now();
+    let emitted = 0;
+    try {
+      const response = await fetchWithRetry(
+        p.url,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+          body: JSON.stringify(requestBody(key, model, messages, options, true)),
+        },
+        options.timeoutMs
+      );
+      if (!response.ok) {
+        const j = await response.json().catch(() => ({}));
+        const msg = j.error?.message || j.error || `${p.label} HTTP ${response.status}`;
+        const err = new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+        err.status = response.status;
+        if (hasNext) { console.warn(`[llmService] ${key}/${model} stream HTTP ${response.status}; falling back to ${models[mi + 1]}`); lastErr = err; continue; }
+        throw err;
+      }
 
-  try {
-    const response = await fetchWithRetry(
-      p.url,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-        body: JSON.stringify(requestBody(key, messages, options, true)),
-      },
-      options.timeoutMs
-    );
-    if (!response.ok) {
-      const j = await response.json().catch(() => ({}));
-      const msg = j.error?.message || j.error || `${p.label} HTTP ${response.status}`;
-      throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let full = "";
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let nl;
-      while ((nl = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, nl).trim();
-        buffer = buffer.slice(nl + 1);
-        if (!line.startsWith("data:")) continue;
-        const data = line.slice(5).trim();
-        if (!data || data === "[DONE]") continue;
-        try {
-          const j = JSON.parse(data);
-          const delta = j.choices?.[0]?.delta?.content || "";
-          if (delta) {
-            full += delta;
-            if (onToken) onToken(delta);
-          }
-        } catch {
-          /* ignore keep-alive / partial lines */
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let full = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trim();
+          if (!data || data === "[DONE]") continue;
+          try {
+            const j = JSON.parse(data);
+            const delta = j.choices?.[0]?.delta?.content || "";
+            if (delta) { full += delta; emitted += delta.length; if (onToken) onToken(delta); }
+          } catch { /* ignore keep-alive / partial lines */ }
         }
       }
+
+      recordSuccess(key, Date.now() - startTime);
+      if (mi > 0) console.log(`[llmService] ${key} used fallback model ${model} (stream)`);
+      return cleanModelResponse(full);
+    } catch (error) {
+      lastErr = error;
+      // Only fall back if nothing was streamed to the client yet.
+      if (emitted === 0 && hasNext) { console.warn(`[llmService] ${key}/${model} stream failed pre-token (${error.message}); falling back to ${models[mi + 1]}`); continue; }
+      recordFailure(key, error.message);
+      throw error;
     }
-
-    const latency = Date.now() - startTime;
-    recordSuccess(key, latency);
-
-    return cleanModelResponse(full);
-  } catch (error) {
-    recordFailure(key);
-    throw error;
   }
+  recordFailure(key, lastErr && lastErr.message);
+  throw lastErr || new Error(`${p.label} stream failed`);
 }
-
-/* ================================================================== */
-/* Enhanced load balancer with intelligent routing                     */
-/* ================================================================== */
 
 async function generateResponse(historyMessages, userMessage, options = {}) {
   const messages = buildMessages(historyMessages, userMessage, options);
@@ -590,7 +660,69 @@ function getProviderStats() {
   }));
 }
 
+/* ================================================================== */
+/* Adaptive tuning + system health                                     */
+/* ================================================================== */
+// Rank configured providers by observed performance (success rate + latency),
+// combined with the live health score. This is what the pool already biases
+// toward when routing; surfacing it lets the system recommend, and the UI show,
+// which provider is actually performing best for this user right now.
+function adaptiveRecommendation() {
+  const configured = poolOrder().filter((k) => providerKey(k));
+  if (!configured.length) return null;
+  const scored = configured.map((k) => {
+    const st = providerStats[k] || {};
+    const total = (st.successCount || 0) + (st.failureCount || 0);
+    const sr = total ? st.successRate : null; // null = no data yet
+    const lat = st.avgLatency || null;
+    const circuit = circuitState(k);
+    let score = getProviderHealth(k) * 100;
+    if (sr != null) score += sr * 50;
+    if (lat) score -= Math.min(lat / 50, 20);
+    if (circuit === "open") score -= 1000;
+    return {
+      key: k,
+      label: PROVIDERS[k].label,
+      successRate: sr != null ? Math.round(sr * 100) : null,
+      avgLatencyMs: lat ? Math.round(lat) : null,
+      circuit,
+      score: Math.round(score),
+    };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  return { best: scored[0].key, bestLabel: scored[0].label, ranking: scored };
+}
+
+function getSystemHealth() {
+  const providers = poolOrder().map((key) => {
+    const st = providerStats[key] || null;
+    const total = st ? st.successCount + st.failureCount : 0;
+    return {
+      key,
+      label: PROVIDERS[key].label,
+      configured: Boolean(providerKey(key)),
+      model: providerModel(key),
+      circuit: circuitState(key),
+      health: Math.round(getProviderHealth(key) * 100),
+      successRate: st && total ? Math.round(st.successRate * 100) : null,
+      avgLatencyMs: st && st.avgLatency ? Math.round(st.avgLatency) : null,
+      consecutiveFailures: st ? st.consecutiveFailures : 0,
+      calls: total,
+      lastFailure: st ? st.lastFailure : null,
+    };
+  });
+  return {
+    providers,
+    incidents: incidents.slice(0, 20),
+    recommendation: adaptiveRecommendation(),
+    circuit: { threshold: CIRCUIT_THRESHOLD, cooldownMs: CIRCUIT_COOLDOWN_MS },
+    generatedAt: Date.now(),
+  };
+}
+
 module.exports = {
+  getSystemHealth,
+  adaptiveRecommendation,
   generateResponse,
   generateResponseStream,
   getProviderStatus,

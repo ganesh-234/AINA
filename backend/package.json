@@ -12,6 +12,7 @@
   "dependencies": {
     "@huggingface/inference": "^4.0.6",
     "@mozilla/readability": "^0.5.0",
+    "@xenova/transformers": "^2.17.2",
     "bcrypt": "^6.0.0",
     "bcryptjs": "^3.0.2",
     "cors": "^2.8.5",

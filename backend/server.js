@@ -18,6 +18,7 @@ require("./config/passport");
 const authRoute = require("./routes/authRoutes");
 const chatRoute = require("./routes/chatRoutes");
 const reportRoute = require("./routes/reportRoutes");
+const issueLog = require("./services/issueLogService");
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -117,6 +118,7 @@ app.use((err, req, res, next) => {
     return res.status(413).json({ error: "Request body too large." });
   }
   console.error("[error]", err && err.stack ? err.stack : err);
+  try { issueLog.logIssue({ kind: "server-error", source: (req.method + " " + (req.path || req.url || "")).slice(0, 120), message: err && err.message, meta: { status: err && err.status } }); } catch { /* best effort */ }
   res.status(err.status || 500).json({ error: err.message || "Internal server error" });
 });
 

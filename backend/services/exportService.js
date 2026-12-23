@@ -55,6 +55,18 @@ const INK = "#0f172a"; // slate-900
 const MUTED = "#475569"; // slate-600
 const LINE = "#e2e8f0"; // slate-200
 
+// LLM output and web extracts occasionally contain HTML entities or invisible
+// control characters. PDFKit renders them literally, so normalise them before
+// tokenisation and before creating text runs.
+function cleanExportText(value) {
+  const named = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&#x27;": "'" };
+  return String(value || "")
+    .replace(/&(amp|lt|gt|quot|#39|#x27);/gi, (entity) => named[entity.toLowerCase()] || entity)
+    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, code) => String.fromCodePoint(parseInt(code, 16)))
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
+}
+
 /* ================================================================== */
 /* 1. Markdown -> styled HTML                                          */
 /* ================================================================== */
@@ -75,7 +87,7 @@ function stripDuplicateTitle(markdown, title) {
 }
 
 function markdownToHtml(markdown, meta = {}) {
-  const src = stripDuplicateTitle(markdown, meta.title);
+  const src = stripDuplicateTitle(cleanExportText(markdown), meta.title);
   const body = marked.parse(src, { gfm: true, breaks: false });
   const title = escapeHtml(meta.title || "Report");
   const subtitle = escapeHtml(meta.template || "");
@@ -147,7 +159,7 @@ function inlineToRuns(tokens) {
       case "text":
         // text tokens may themselves carry nested inline tokens
         if (t.tokens && t.tokens.length) runs.push(...inlineToRuns(t.tokens));
-        else runs.push({ text: t.text });
+        else runs.push({ text: cleanExportText(t.text) });
         break;
       case "strong":
         runs.push(...inlineToRuns(t.tokens).map((r) => ({ ...r, bold: true })));
@@ -156,7 +168,7 @@ function inlineToRuns(tokens) {
         runs.push(...inlineToRuns(t.tokens).map((r) => ({ ...r, italics: true })));
         break;
       case "codespan":
-        runs.push({ text: t.text, font: undefined, color: "#b91c1c", background: "#f1f5f9" });
+        runs.push({ text: cleanExportText(t.text), font: undefined, color: "#b91c1c", background: "#f1f5f9" });
         break;
       case "link":
         runs.push(...inlineToRuns(t.tokens).map((r) => ({ ...r, color: BRAND, link: t.href })));
@@ -169,7 +181,7 @@ function inlineToRuns(tokens) {
         break;
       default:
         if (t.tokens && t.tokens.length) runs.push(...inlineToRuns(t.tokens));
-        else if (t.text != null) runs.push({ text: t.text });
+        else if (t.text != null) runs.push({ text: cleanExportText(t.text) });
     }
   }
   return runs.length ? runs : [{ text: "" }];
@@ -186,7 +198,7 @@ function listToPdf(token) {
       } else if (child.type === "paragraph") {
         parts.push({ text: inlineToRuns(child.tokens) });
       } else if (child.text) {
-        parts.push({ text: child.text });
+        parts.push({ text: cleanExportText(child.text) });
       }
     }
     return parts.length === 1 ? parts[0] : parts;
@@ -246,17 +258,17 @@ function tokensToPdfContent(tokens) {
         break;
       default:
         if (t.tokens) content.push({ text: inlineToRuns(t.tokens), style: "p" });
-        else if (t.text) content.push({ text: t.text, style: "p" });
+        else if (t.text) content.push({ text: cleanExportText(t.text), style: "p" });
     }
   }
   return content;
 }
 
 function markdownToPdf(markdown, meta = {}) {
-  const tokens = marked.lexer(stripDuplicateTitle(markdown, meta.title), { gfm: true });
+  const tokens = marked.lexer(stripDuplicateTitle(cleanExportText(markdown), meta.title), { gfm: true });
   const bodyContent = tokensToPdfContent(tokens);
 
-  const title = meta.title || "Report";
+  const title = cleanExportText(meta.title || "Report");
   const subtitle = meta.template ? " · " + meta.template : "";
   const generated = meta.generatedAt || new Date().toISOString().slice(0, 10);
 
@@ -282,7 +294,7 @@ function markdownToPdf(markdown, meta = {}) {
       { canvas: [{ type: "line", x1: 0, y1: 0, x2: 483, y2: 0, lineWidth: 2, lineColor: BRAND }], margin: [0, 8, 0, 4] },
       ...(meta.objective
         ? [{
-            table: { widths: ["*"], body: [[{ text: [{ text: "Objective: ", bold: true }, { text: meta.objective }], fillColor: "#fff7ed", margin: [10, 8, 10, 8], fontSize: 10 }]] },
+            table: { widths: ["*"], body: [[{ text: [{ text: "Objective: ", bold: true }, { text: cleanExportText(meta.objective) }], fillColor: "#fff7ed", margin: [10, 8, 10, 8], fontSize: 10 }]] },
             layout: { hLineWidth: () => 0, vLineWidth: (i) => (i === 0 ? 3 : 0), vLineColor: () => BRAND },
             margin: [0, 14, 0, 6],
           }]

@@ -6,6 +6,7 @@ const { classifyDocument } = require("../services/documentIntelligenceService");
 const { buildSynthesisPrompt } = require("../services/parallelReportService");
 const { generateChainedReport } = require("../services/promptChainService");
 const { __test: evidence } = require("../controllers/reportControllers");
+const { parseBibliography } = require("../services/referenceImportService");
 
 // templates
 assert.equal(resolveTemplate("medical").key, "medical");
@@ -44,6 +45,13 @@ assert.equal(packed.citations[0].chunkIndex, 7);
 assert.equal(packed.citations[0].page, 4);
 assert.equal(packed.citations[0].section, "Results");
 assert.match(packed.citations[0].excerpt, /24%/);
+
+// Bibliographies are resolved from explicit public identifiers, with arXiv
+// preferred because it provides a reliable public PDF for source ingestion.
+const refs = parseBibliography('[1] Lewis et al. “Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks.” arXiv:2005.11401.\n\n[2] Wu et al. “AI Chains.” doi:10.1145/3491102.3517582. arXiv:2110.01691.');
+assert.equal(refs.length, 2);
+assert.equal(refs[0].url, "https://arxiv.org/pdf/2005.11401.pdf");
+assert.equal(refs[1].url, "https://arxiv.org/pdf/2110.01691.pdf");
 
 // report chain with stubbed model (no network)
 (async () => {

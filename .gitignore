@@ -32,3 +32,7 @@ Thumbs.db
 Claude outputs/
 backend/services/llmService.backup.js
 backend/services/llmService.enhanced.js
+
+# self-improvement loop (local logs and generated digest)
+backend/logs/
+self-improve/DIGEST.md

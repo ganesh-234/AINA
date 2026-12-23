@@ -10,6 +10,10 @@ module.exports = mongoose.model(
       // Each chunk carries an optional semantic embedding for RAG retrieval.
       chunks: [{ index: Number, text: String, page: Number, section: String, evidenceIds: [String], embedding: { type: [Number], default: undefined } }],
       documentType: { type: String, default: "other" },
+      // User organization: a single collection/folder name and free-form tags.
+      // Stored as "folder" because "collection" is a reserved Mongoose path.
+      folder: { type: String, default: "", trim: true },
+      tags: { type: [String], default: [] },
       documentMetadata: { title: String, doi: String, publicationYear: String, abstract: String },
       sections: [{ id: String, heading: String, page: Number, charCount: Number }],
       evidence: [{ id: String, kind: String, claim: String, quote: String, section: String, page: Number, confidence: Number }],

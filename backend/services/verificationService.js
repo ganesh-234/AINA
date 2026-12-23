@@ -1,238 +1,158 @@
 "use strict";
-
-const { generateResponse } = require("./llmService");
-const { embedQuery, cosine } = require("./embeddingService");
-
 /**
- * Verification Service
- * Implements multi-step verification to reduce hallucinations
+ * verificationService.js — claim-level grounding.
  *
- * Process:
- * 1. Extract grounded facts from sources
- * 2. Generate report based on facts
- * 3. Verify each claim against sources
- * 4. Correct or flag unsupported claims
+ * For a finished report, this splits the body into sentences and scores each
+ * one against the report's own source chunks using embedding cosine similarity
+ * (the chunk vectors are already stored, so this costs ONE embedding batch for
+ * the report's sentences — no extra text generation, which keeps it cheap on
+ * the free provider tiers). Each sentence is labelled:
+ *     supported  — strong match to a source passage
+ *     partial    — a weak/indirect match worth a human check
+ *     unsupported— no good match in the evidence
+ * Headings, list scaffolding, and the "Sources Used" section are not graded.
+ *
+ * If embeddings are unavailable it falls back to keyword overlap so the feature
+ * still returns something rather than failing.
  */
 
-/**
- * Extract factual statements from sources
- * This creates a grounded "brief" of facts before generation
- */
-async function extractGroundedFacts(sources, objective) {
-  const sourceTexts = sources.map((s, i) =>
-    `[Source ${i + 1}: ${s.title}]\n${s.content}\n`
-  ).join("\n---\n\n");
+const { embedMany, cosine } = require("./embeddingService");
 
-  const prompt = `You are a factual extraction assistant. Read the following source documents carefully and extract ONLY the key facts, findings, and data points that are explicitly stated in the sources.
+const SUPPORTED_MIN = parseFloat(process.env.GROUND_SUPPORTED_MIN || "0.68");
+const PARTIAL_MIN = parseFloat(process.env.GROUND_PARTIAL_MIN || "0.52");
+const MAX_SENTENCES = parseInt(process.env.GROUND_MAX_SENTENCES || "90", 10);
 
-SOURCES:
-${sourceTexts}
+// Split a markdown report into ordered items: headings (not graded) and
+// gradeable text sentences. The "Sources Used" / "References" tail is dropped.
+function splitClaims(content) {
+  let text = String(content || "").replace(/\r\n/g, "\n");
+  // Drop the bibliography tail — it is not a factual claim to ground.
+  text = text.replace(/\n#{1,6}\s*(sources used|references|bibliography)[\s\S]*$/i, "\n");
 
-OBJECTIVE: ${objective}
+  const items = [];
+  let order = 0;
+  const lines = text.split("\n");
+  let para = [];
 
-Extract factual statements that are:
-1. Explicitly stated in the sources (no inference)
-2. Relevant to the objective
-3. Include specific data, numbers, and citations
-
-Format each fact as:
-- [Fact] (Source: [source title])
-
-Be comprehensive but DO NOT add information not present in the sources.`;
-
-  const response = await generateResponse([], prompt, {
-    temperature: 0.1, // Low temperature for factual extraction
-    maxTokens: 2000,
-    taskType: "verification",
-    throwOnFailure: true,
-  });
-
-  return response;
-}
-
-/**
- * Verify claims in generated content against sources
- * Returns claims that need correction
- */
-async function verifyClaims(generatedText, sources) {
-  // Split generated text into claims (sentences/paragraphs)
-  const claims = generatedText
-    .split(/[.!?]+/)
-    .map(s => s.trim())
-    .filter(s => s.length > 20); // Filter out very short fragments
-
-  const verificationResults = [];
-
-  // Check each claim against sources
-  for (const claim of claims.slice(0, 50)) { // Limit to first 50 claims
-    const isSupported = await verifyClaimAgainstSources(claim, sources);
-
-    if (!isSupported) {
-      verificationResults.push({
-        claim,
-        supported: false,
-        confidence: 'low',
-      });
+  const flushPara = () => {
+    const joined = para.join(" ").replace(/\s+/g, " ").trim();
+    para = [];
+    if (!joined) return;
+    // Sentence split (keep it simple; abbreviations may over-split, which is harmless here).
+    const sentences = joined.match(/[^.!?]+[.!?]+(?=\s|$)|[^.!?]+$/g) || [joined];
+    for (const raw of sentences) {
+      const s = raw.replace(/^[\s\-*•\d.)]+/, "").trim(); // strip list/number scaffolding
+      if (s.replace(/[^a-zA-Z0-9]/g, "").length < 15) continue; // skip tiny fragments
+      items.push({ order: order++, type: "text", text: s });
     }
-  }
+  };
 
-  return verificationResults;
+  for (const line of lines) {
+    const l = line.trim();
+    const h = l.match(/^#{1,6}\s+(.*)$/);
+    if (h) {
+      flushPara();
+      items.push({ order: order++, type: "heading", text: h[1].trim() });
+      continue;
+    }
+    if (!l) { flushPara(); continue; }
+    para.push(l);
+  }
+  flushPara();
+  return items;
+}
+
+const kw = (t) => new Set(String(t).toLowerCase().match(/[a-z0-9]{3,}/g) || []);
+function keywordScore(sentence, chunks) {
+  const q = kw(sentence);
+  if (!q.size) return 0;
+  let best = 0;
+  for (const c of chunks) {
+    const set = kw(c.text);
+    let hit = 0;
+    for (const w of q) if (set.has(w)) hit += 1;
+    best = Math.max(best, hit / q.size);
+  }
+  return best;
+}
+
+function verdictFor(score) {
+  if (score >= SUPPORTED_MIN) return "supported";
+  if (score >= PARTIAL_MIN) return "partial";
+  return "unsupported";
 }
 
 /**
- * Check if a single claim is supported by the sources
+ * groundReport({ content, sources }) → { sentences, summary, method }
+ * `sources` must be the report's source docs (with chunk embeddings already
+ * populated by the caller via ensureEmbeddings).
  */
-async function verifyClaimAgainstSources(claim, sources) {
-  try {
-    // Use semantic search to find relevant passages
-    const claimEmbedding = await embedQuery(claim);
-    if (!claimEmbedding?.vector) return true; // Verification is unavailable; do not falsely flag a claim.
+async function groundReport({ content, sources }) {
+  const items = splitClaims(content);
+  const textItems = items.filter((it) => it.type === "text").slice(0, MAX_SENTENCES);
 
-    let maxSimilarity = 0;
-    let compared = false;
-
-    for (const source of sources) {
-      if (!source.chunks || !Array.isArray(source.chunks)) continue;
-
-      for (const chunk of source.chunks) {
-        if (!chunk.embedding) continue;
-
-        if (source.embedModel !== claimEmbedding.model) continue;
-        const similarity = cosine(claimEmbedding.vector, chunk.embedding);
-        compared = true;
-        maxSimilarity = Math.max(maxSimilarity, similarity);
+  // Gather the source chunks (with any stored embeddings).
+  const chunks = [];
+  for (const s of sources || []) {
+    for (const c of s.chunks || []) {
+      if (c && String(c.text || "").trim()) {
+        chunks.push({ text: c.text, embedding: c.embedding, embedModel: s.embedModel, sourceTitle: s.title });
       }
     }
-
-    // If similarity is high enough, claim is likely supported
-    return !compared || maxSimilarity > 0.75; // Threshold for support
-  } catch (error) {
-    console.error('Error verifying claim:', error);
-    return true; // If verification fails, assume supported (fail-safe)
-  }
-}
-
-/**
- * Generate corrected version of unsupported claims
- */
-async function correctUnsupportedClaims(originalText, unsupportedClaims, sources) {
-  if (unsupportedClaims.length === 0) {
-    return originalText;
   }
 
-  const sourceTexts = sources.map((s, i) =>
-    `[Source ${i + 1}: ${s.title}]\n${s.content.substring(0, 5000)}\n`
-  ).join("\n---\n\n");
+  let method = "embedding";
+  let queryVecs = null;
+  const embedded = chunks.some((c) => c.embedding && c.embedding.length);
+  if (embedded && textItems.length) {
+    const res = await embedMany(textItems.map((t) => t.text), "query").catch(() => null);
+    if (res && res.vectors.length === textItems.length) {
+      queryVecs = { model: res.model, vectors: res.vectors };
+    }
+  }
+  if (!queryVecs) method = "keyword";
 
-  const claimsList = unsupportedClaims
-    .map((c, i) => `${i + 1}. "${c.claim}"`)
-    .join('\n');
-
-  const prompt = `You are a fact-checking assistant. The following claims may not be fully supported by the source documents. Your task is to either:
-1. Find support for the claim in the sources and cite it
-2. Modify the claim to accurately reflect what the sources say
-3. Mark the claim for removal if it cannot be supported
-
-SOURCES:
-${sourceTexts}
-
-CLAIMS TO VERIFY:
-${claimsList}
-
-For each claim, respond in this format:
-Claim [number]: [SUPPORTED/MODIFY/REMOVE]
-Justification: [explanation]
-${unsupportedClaims.length > 0 ? 'Corrected version: [if modifying, provide the corrected claim with citation]' : ''}
-
-Be strict: only mark as SUPPORTED if you can point to explicit evidence in the sources.`;
-
-  const response = await generateResponse([], prompt, {
-    temperature: 0.2,
-    maxTokens: 2000,
-    taskType: "verification",
-    throwOnFailure: true,
+  const graded = new Map();
+  textItems.forEach((it, idx) => {
+    let score = 0, bestSource = "";
+    if (queryVecs) {
+      const v = queryVecs.vectors[idx];
+      for (const c of chunks) {
+        if (!c.embedding || !c.embedding.length || c.embedModel !== queryVecs.model) continue;
+        const sim = cosine(v, c.embedding);
+        if (sim > score) { score = sim; bestSource = c.sourceTitle; }
+      }
+    } else {
+      // keyword fallback
+      let best = 0, bs = "";
+      for (const c of chunks) {
+        const q = kw(it.text); let hit = 0;
+        const set = kw(c.text);
+        for (const w of q) if (set.has(w)) hit += 1;
+        const sc = q.size ? hit / q.size : 0;
+        if (sc > best) { best = sc; bs = c.sourceTitle; }
+      }
+      score = best; bestSource = bs;
+    }
+    graded.set(it.order, { verdict: verdictFor(score), score: Math.round(score * 100) / 100, bestSource });
   });
 
-  return response;
-}
+  const sentences = items.map((it) => {
+    if (it.type !== "text" || !graded.has(it.order)) return { ...it, verdict: "na" };
+    return { ...it, ...graded.get(it.order) };
+  });
 
-/**
- * Main verification workflow
- */
-async function verifyAndCorrectReport(generatedText, sources, objective) {
-  try {
-    console.log('Starting verification workflow...');
-
-    // Step 1: Extract grounded facts
-    console.log('Step 1: Extracting grounded facts...');
-    const groundedFacts = await extractGroundedFacts(sources, objective);
-
-    // Step 2: Verify claims
-    console.log('Step 2: Verifying claims against sources...');
-    const unsupportedClaims = await verifyClaims(generatedText, sources);
-
-    // Step 3: Correct unsupported claims if any found
-    let corrections = null;
-    if (unsupportedClaims.length > 0) {
-      console.log(`Found ${unsupportedClaims.length} potentially unsupported claims. Generating corrections...`);
-      corrections = await correctUnsupportedClaims(generatedText, unsupportedClaims, sources);
-    } else {
-      console.log('All claims appear to be supported by sources.');
-    }
-
-    return {
-      verified: unsupportedClaims.length === 0,
-      groundedFacts,
-      unsupportedClaims,
-      corrections,
-      verificationPassed: unsupportedClaims.length === 0,
-    };
-  } catch (error) {
-    console.error('Verification workflow error:', error);
-    return {
-      verified: false,
-      error: error.message,
-      verificationPassed: false,
-    };
-  }
-}
-
-/**
- * Quick verification check (for use in streaming)
- * Less comprehensive but faster
- */
-async function quickVerificationCheck(text, sources) {
-  // Sample random sentences for verification
-  const sentences = text.split(/[.!?]+/).filter(s => s.trim().length > 20);
-  const sampleSize = Math.min(10, sentences.length);
-  const samples = [];
-
-  for (let i = 0; i < sampleSize; i++) {
-    const idx = Math.floor(Math.random() * sentences.length);
-    samples.push(sentences[idx]);
-  }
-
-  let supportedCount = 0;
-  for (const sample of samples) {
-    const isSupported = await verifyClaimAgainstSources(sample, sources);
-    if (isSupported) supportedCount++;
-  }
-
-  const supportRatio = sampleSize ? supportedCount / sampleSize : 1;
-
-  return {
-    supportRatio,
-    confidence: supportRatio > 0.8 ? 'high' : supportRatio > 0.6 ? 'medium' : 'low',
-    samplesChecked: sampleSize,
-    samplesSupported: supportedCount,
+  const counts = { supported: 0, partial: 0, unsupported: 0, na: 0 };
+  for (const s of sentences) counts[s.verdict] = (counts[s.verdict] || 0) + 1;
+  const graded_total = counts.supported + counts.partial + counts.unsupported || 1;
+  const summary = {
+    ...counts,
+    gradedTotal: counts.supported + counts.partial + counts.unsupported,
+    supportedPct: Math.round((counts.supported / graded_total) * 100),
+    method,
+    thresholds: { supported: SUPPORTED_MIN, partial: PARTIAL_MIN },
   };
+  return { sentences, summary, method };
 }
 
-module.exports = {
-  extractGroundedFacts,
-  verifyClaims,
-  verifyClaimAgainstSources,
-  correctUnsupportedClaims,
-  verifyAndCorrectReport,
-  quickVerificationCheck,
-};
+module.exports = { groundReport, splitClaims };

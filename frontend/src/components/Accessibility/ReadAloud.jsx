@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { FaPlay, FaPause, FaStop, FaCog } from 'react-icons/fa';
+import { FaPlay, FaPause, FaStop, FaCog, FaTimes } from 'react-icons/fa';
 import { useTextToSpeech } from '../../hooks/useTextToSpeech';
 
 /**
@@ -34,6 +34,14 @@ export default function ReadAloud({ text, autoPlay = false, className = '' }) {
     };
   }, [autoPlay, text, isSupported, speak, cancel]);
 
+  useEffect(() => {
+    const closeOnEscape = (event) => {
+      if (event.key === 'Escape') setShowSettings(false);
+    };
+    window.addEventListener('keydown', closeOnEscape);
+    return () => window.removeEventListener('keydown', closeOnEscape);
+  }, []);
+
   const handlePlay = () => {
     if (isPaused) {
       resume();
@@ -56,7 +64,7 @@ export default function ReadAloud({ text, autoPlay = false, className = '' }) {
 
   return (
     <div
-      className={`flex items-center gap-2 p-3 bg-blue-50 dark:bg-blue-900/20 rounded-lg border border-blue-200 dark:border-blue-800 ${className}`}
+      className={`relative flex items-center gap-2 p-3 bg-blue-50 dark:bg-blue-900/20 rounded-lg border border-blue-200 dark:border-blue-800 ${className}`}
       role="region"
       aria-label="Read aloud controls"
     >
@@ -113,10 +121,19 @@ export default function ReadAloud({ text, autoPlay = false, className = '' }) {
       </span>
 
       {showSettings && (
-        <div className="absolute mt-2 p-4 bg-white dark:bg-gray-800 rounded-lg shadow-lg border border-gray-200 dark:border-gray-700 z-10 min-w-[300px]">
-          <h3 className="text-sm font-semibold mb-3 text-gray-900 dark:text-gray-100">
-            Speech Settings
-          </h3>
+        <div className="absolute right-0 top-full mt-2 p-4 bg-white dark:bg-gray-800 rounded-lg shadow-lg border border-gray-200 dark:border-gray-700 z-10 min-w-[300px]" role="dialog" aria-label="Speech settings">
+          <div className="mb-3 flex items-center justify-between gap-4">
+            <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">Speech Settings</h3>
+            <button
+              type="button"
+              onClick={() => setShowSettings(false)}
+              className="flex h-7 w-7 items-center justify-center rounded text-gray-500 hover:bg-gray-100 hover:text-gray-800 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:text-gray-300 dark:hover:bg-gray-700 dark:hover:text-white"
+              aria-label="Close speech settings"
+              title="Close"
+            >
+              <FaTimes aria-hidden="true" />
+            </button>
+          </div>
 
           <div className="space-y-4">
             <div>

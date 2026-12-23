@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { marked } from "marked";
+import DOMPurify from "dompurify";
 import {
   FaPen,
   FaCopy,
@@ -259,6 +261,10 @@ export default function MainChat() {
     return () => clearInterval(interval);
   }, [chat, pausedResponseId]);
 
+  // Render assistant markdown (bold, lists, code, tables) like Claude/ChatGPT.
+  const renderMarkdown = (md) =>
+    DOMPurify.sanitize(marked.parse(String(md || ""), { gfm: true, breaks: true }));
+
   // Render message with typing animation
   const renderMessage = (message, index) => {
     const isTyping = message.loading && message.isTyping;
@@ -283,7 +289,11 @@ export default function MainChat() {
                 : "bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-900 dark:text-gray-100"
             }`}
         >
-          <span>{message.content}</span>
+          {isAssistant && !isTyping && !isThinking ? (
+            <div className="report-prose leading-relaxed" dangerouslySetInnerHTML={{ __html: renderMarkdown(message.content) }} />
+          ) : (
+            <span className="whitespace-pre-wrap">{message.content}</span>
+          )}
           {isTyping && (
             <span className="inline-block w-0.5 h-4 bg-gray-600 dark:bg-gray-300 ml-1 typing-cursor"></span>
           )}

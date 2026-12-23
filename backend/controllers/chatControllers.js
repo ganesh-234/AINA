@@ -34,8 +34,17 @@ const createConversation = async (req, res) => {
   }
 };
 
+// Reply length for the chat assistant. A generous cap lets the model answer at
+// a natural, dynamic length (short for short questions, longer when needed) and
+// stop on its own, the way Claude or ChatGPT do, instead of being cut off at a
+// small fixed limit. Tunable via CHAT_REPLY_MAX_TOKENS.
+const CHAT_REPLY_MAX_TOKENS = parseInt(process.env.CHAT_REPLY_MAX_TOKENS || "4096", 10);
+
 async function genmerateTherapyResponse(historyMessages, userMessage) {
-  return await generateResponse(historyMessages, userMessage);
+  return await generateResponse(historyMessages, userMessage, {
+    maxTokens: CHAT_REPLY_MAX_TOKENS,
+    preserveNewlines: true,
+  });
 }
 
 const sendMessage = async (req, res) => {
